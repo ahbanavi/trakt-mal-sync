@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """trakt-mal-sync: one-way sync of a Trakt.tv watch history to a MyAnimeList anime list.
 
-Trakt is read only. The script talks to Trakt with a client ID alone and calls nothing but GET,
-so it never holds a Trakt OAuth token and cannot change anything there. It needs a public Trakt
-profile for that reason.
+Trakt is only read. Since December 2026 Trakt shows callers without a user token just the newest 25
+items of a history, so the script signs in with Trakt's device flow. Trakt has no read-only scope:
+the token could write, but apart from the sign-in itself the script sends nothing but GET.
 
 MAL is written through the official API v2 with an OAuth token from a PKCE login.
 
@@ -12,6 +12,7 @@ anibridge-mappings (explicit TMDB to MAL episode ranges), then air dates, then F
 (TMDB season + episode offset). See resolve_show().
 
 Usage:
+  trakt_mal_sync.py trakt-login            # sign in to Trakt with a code
   trakt_mal_sync.py login-url              # print the MAL authorize URL
   trakt_mal_sync.py login-code <url|code>  # finish the MAL login
   trakt_mal_sync.py sync                   # dry run: show what would change on MAL
@@ -37,7 +38,7 @@ from zoneinfo import ZoneInfo
 
 import requests
 
-__version__ = "1.1.0"
+__version__ = "1.2.0"
 
 TRAKT_API = "https://api.trakt.tv"
 MAL_API = "https://api.myanimelist.net/v2"
@@ -187,26 +188,89 @@ def http(session: requests.Session, method: str, url: str, retries: int = 5, **k
 
 
 class Trakt:
-    """Read-only Trakt client: a client ID and GET requests, nothing else."""
+    """Trakt client that only reads: GET requests, plus the OAuth calls for its own token."""
 
-    def __init__(self, client_id: str, user: str):
+    def __init__(self, cfg: Config):
+        self.client_id = cfg.trakt_client_id
+        self.token_file = cfg.state_dir / "trakt_token.json"
         self.s = requests.Session()
         self.s.headers.update(
             {
                 "Content-Type": "application/json",
                 "trakt-api-version": "2",
-                "trakt-api-key": client_id,
+                "trakt-api-key": self.client_id,
                 "User-Agent": USER_AGENT,
             }
         )
-        self.user = f"users/{urllib.parse.quote(user, safe='')}"
+        self.user = f"users/{urllib.parse.quote(cfg.trakt_user, safe='')}"
+
+    # OAuth (device flow, which needs no client secret)
+
+    def login(self) -> None:
+        r = self._oauth("device/code", {})
+        if r.status_code != 200:
+            raise SyncError(f"Trakt device code request failed: HTTP {r.status_code} {r.text[:300]}")
+        device = r.json()
+        print(f"Open {device['verification_url']} and enter the code {device['user_code']}")
+        print(f"Waiting up to {device['expires_in'] // 60} minutes ...", flush=True)
+        deadline = time.monotonic() + device["expires_in"]
+        while time.monotonic() < deadline:
+            time.sleep(device["interval"])
+            r = self._oauth("device/token", {"code": device["device_code"]})
+            if r.status_code == 200:
+                self._save_token(r.json())
+                return
+            if r.status_code != 400:  # 400: not approved yet
+                reason = {410: "the code expired", 418: "denied on Trakt"}.get(r.status_code, "")
+                raise SyncError(f"Trakt login failed: HTTP {r.status_code} {reason or r.text[:300]}")
+        raise SyncError("Trakt login failed: the code expired")
+
+    def refresh(self) -> None:
+        token = read_json(self.token_file)
+        if not token:
+            raise SyncError("not logged in to Trakt; run trakt-login")
+        r = self._oauth(
+            "token", {"grant_type": "refresh_token", "refresh_token": token["refresh_token"]}
+        )
+        if r.status_code != 200:
+            raise SyncError(
+                f"Trakt token refresh failed: HTTP {r.status_code} {r.text[:300]}; run trakt-login"
+            )
+        self._save_token(r.json())
+
+    def _oauth(self, path: str, data: dict) -> requests.Response:
+        body = {"client_id": self.client_id, **data}
+        return http(self.s, "POST", f"{TRAKT_API}/oauth/{path}", json=body)
+
+    def _save_token(self, body: dict) -> None:
+        # a refresh token works once, so the new pair has to be on disk before anything else runs
+        write_json(
+            self.token_file,
+            {
+                "access_token": body["access_token"],
+                "refresh_token": body["refresh_token"],
+                "expires_at": int(time.time()) + int(body.get("expires_in", 0)),
+            },
+        )
+
+    # API
 
     def get(self, path: str, **params) -> requests.Response:
-        r = http(self.s, "GET", f"{TRAKT_API}/{path}", params=params)
-        if r.status_code == 401 or r.status_code == 403:
-            raise SyncError(f"Trakt {path}: HTTP {r.status_code}; is the profile public?")
+        token = read_json(self.token_file)
+        if not token:
+            raise SyncError("not logged in to Trakt; run trakt-login")
+        headers = {"Authorization": f"Bearer {token['access_token']}"}
+        r = http(self.s, "GET", f"{TRAKT_API}/{path}", params=params, headers=headers)
+        if r.status_code == 401:
+            raise SyncError(f"Trakt {path}: HTTP 401; run trakt-login")
+        if r.status_code == 403:
+            raise SyncError(f"Trakt {path}: HTTP 403; is the profile private, or the API app gone?")
         if r.status_code != 200:
             raise SyncError(f"Trakt {path}: HTTP {r.status_code} {r.text[:200]}")
+        # Trakt caps what it shows a caller it does not take for signed in, and ignores the type
+        # filter. A sync from that would pass for a complete one.
+        if depth := r.headers.get("X-Visitor-Depth"):
+            raise SyncError(f"Trakt {path}: only the newest {depth} items were returned; run trakt-login")
         return r
 
     def profile(self) -> dict:
@@ -1034,10 +1098,12 @@ def sync(cfg: Config, apply: bool, only: set[int] | None = None) -> int:
         lines.append(msg)
 
     report = Report()
+    # both on every run: keeps the refresh token chains young
+    trakt = Trakt(cfg)
+    trakt.refresh()
     mal = Mal(cfg)
-    mal.refresh()  # every run: keeps the refresh token chain young
+    mal.refresh()
     mapping = load_mapping(cfg, log)
-    trakt = Trakt(cfg.trakt_client_id, cfg.trakt_user)
     data = load_trakt(cfg, trakt, log)
     mylist = mal.animelist()
     log(f"MAL: {len(mylist)} entries on the list")
@@ -1145,6 +1211,7 @@ def main() -> int:
     ap.add_argument("--config", help="KEY=VALUE env file to load (process env wins)")
     ap.add_argument("--version", action="version", version=__version__)
     sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("trakt-login", help="sign in to Trakt: prints a code to enter on trakt.tv")
     sub.add_parser("login-url", help="print the MAL authorize URL")
     lc = sub.add_parser("login-code", help="finish the MAL login with the redirect URL or code")
     lc.add_argument("code")
@@ -1165,6 +1232,11 @@ def main() -> int:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             raise SyncError("another run holds the lock")
+        if args.cmd == "trakt-login":
+            trakt = Trakt(cfg)
+            trakt.login()
+            print(f"Trakt login saved to {trakt.token_file}")
+            return 0
         mal = Mal(cfg)
         if args.cmd == "login-url":
             print(mal.login_url())

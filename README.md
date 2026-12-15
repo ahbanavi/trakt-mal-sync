@@ -4,11 +4,13 @@ One-way sync of a [Trakt.tv](https://trakt.tv) watch history to a
 [MyAnimeList](https://myanimelist.net) anime list. Trakt is the source and stays untouched; MAL
 follows it. Run it from cron or a systemd timer.
 
-- **Trakt is read only by construction.** The script sends a client ID and GET requests, nothing
-  else. It never holds a Trakt OAuth token, so it cannot change your Trakt data even by mistake.
-  The flip side: your Trakt profile must be public.
+- **Trakt is only read.** Apart from signing in, the script sends Trakt nothing but GET requests.
+  It does hold a Trakt OAuth token, and Trakt has no read-only scope, so keep the state directory
+  private. Since December 2026 Trakt shows callers without a token
+  [only the newest 25 items](https://github.com/trakt/trakt-rippple/issues/54) of a history, so
+  versions before 1.2.0 no longer work.
 - **MAL is written through the official API v2**, with a token from a one-time PKCE login. The
-  token refreshes itself on every run.
+  token refreshes itself on every run, as does the Trakt one.
 - **Dry run by default.** `sync` prints what would change; `sync --apply` writes it.
 - Single file, Python 3.9+ and `requests`. No database.
 
@@ -90,13 +92,19 @@ pip install requests   # if your Python lacks it
 ```
 
 1. **Trakt app.** Create one at <https://trakt.tv/oauth/applications> and copy its client ID.
-   Any redirect URI will do; OAuth is never used. Trakt currently asks for VIP to create apps.
-   Make your profile public (Settings ▸ Privacy).
+   Any redirect URI will do; the device flow doesn't use it, nor the client secret. Trakt
+   currently asks for VIP to create apps.
 2. **MAL client.** Create one at <https://myanimelist.net/apiconfig> with app type *other* (no
    secret) and a redirect URL such as `http://localhost/callback`. Nothing needs to listen there.
 3. **Config.** Copy [config.example.env](config.example.env) to a private file (`chmod 600`) and
    fill it in.
-4. **Log in to MAL.** The PKCE verifier stays on the machine that runs the sync; only the code from
+4. **Sign in to Trakt.** This prints a code and waits for you to enter it on trakt.tv:
+
+   ```bash
+   ./trakt_mal_sync.py --config sync.env trakt-login
+   ```
+
+5. **Log in to MAL.** The PKCE verifier stays on the machine that runs the sync; only the code from
    the redirect is pasted back:
 
    ```bash
@@ -105,7 +113,7 @@ pip install requests   # if your Python lacks it
    ./trakt_mal_sync.py --config sync.env login-code 'http://localhost/callback?code=...&state=...'
    ```
 
-5. **Dry run, read, apply.**
+6. **Dry run, read, apply.**
 
    ```bash
    ./trakt_mal_sync.py --config sync.env sync                 # what would change
@@ -113,7 +121,7 @@ pip install requests   # if your Python lacks it
    ./trakt_mal_sync.py --config sync.env sync --apply
    ```
 
-6. **Schedule it.** [systemd/](systemd/) holds a oneshot service and a weekly timer. They expect
+7. **Schedule it.** [systemd/](systemd/) holds a oneshot service and a weekly timer. They expect
    the script in `/opt/trakt-mal-sync/` and the config in `/etc/trakt-mal-sync.env`:
 
    ```bash
@@ -122,8 +130,9 @@ pip install requests   # if your Python lacks it
    systemctl daemon-reload && systemctl enable --now trakt-mal-sync.timer
    ```
 
-The MAL refresh token is rotated on every run. If runs stop for over a month it can expire; then
-repeat step 4.
+Both refresh tokens are rotated on every run. If runs stop for over a month they can expire; then
+repeat step 4 or 5. A Trakt refresh token works only once, so don't share the state directory
+between two machines.
 
 ## Configuration
 
@@ -148,6 +157,7 @@ Process environment variables win over the `--config` file.
 
 | File | |
 |---|---|
+| `trakt_token.json` | Trakt access and refresh token (`0600`) |
 | `mal_token.json` | MAL access and refresh token (`0600`) |
 | `anime-list-full.json`, `anibridge-mappings.json` | cached mappings, refreshed after 6 days |
 | `mal_anime.json` | cached MAL episode counts, types, airing status and dates |
@@ -157,7 +167,7 @@ Process environment variables win over the `--config` file.
 
 ## Limitations
 
-- Dropped and on-hold shows on Trakt are not visible without OAuth, so they are not synced.
+- Dropped shows on Trakt are not synced.
 - Rewatch counts are not synced.
 - Specials (season 0) map through anibridge or their release date; movies are matched by their
   TMDB movie id.
